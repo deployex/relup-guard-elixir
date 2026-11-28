@@ -31,6 +31,13 @@ patch_mix_versions
 
 cd "$WORKING_DIRECTORY" || exit 1
 export MIX_ENV="$MIX_ENV_VALUE"
+
+# The same suffix patch_mix_versions appends, for a project whose version it
+# cannot patch: one read from the environment or from a file when mix.exs is
+# compiled. Its build-command can use it to build a version of its own for
+# this ref, e.g. MY_APP_VERSION="1.0.0+${RELUP_GUARD_VERSION_SUFFIX}" mix release
+export RELUP_GUARD_VERSION_SUFFIX="$SUFFIX"
+
 bash -euo pipefail -c "$BUILD_COMMAND"
 
 # A glob with nullglob, not `ls` piped through a read loop: parsing ls
@@ -59,7 +66,7 @@ if [ "${#CANDIDATES[@]}" -gt 0 ]; then
 fi
 
 if [ "${#NEW_CANDIDATES[@]}" -ne 1 ]; then
-  echo "::error title=Expected exactly one release tarball::_build/${MIX_ENV_VALUE} for '${RELEASE_NAME}' at ${REF} matched ${#NEW_CANDIDATES[@]} tarball(s): ${NEW_CANDIDATES[*]:-none}. relup-guard-elixir already appends a build-only, per-commit suffix to every version it found, so this almost always means old-ref and new-ref resolved to the exact same commit - there's nothing to build a second version from. If they're genuinely different commits, check that mix.exs releases[:${RELEASE_NAME}][:steps] includes :tar."
+  echo "::error title=Expected exactly one release tarball::_build/${MIX_ENV_VALUE} for '${RELEASE_NAME}' at ${REF} matched ${#NEW_CANDIDATES[@]} tarball(s): ${NEW_CANDIDATES[*]:-none}. relup-guard-elixir already appends a build-only, per-commit suffix to every version it found, so this usually means old-ref and new-ref resolved to the exact same commit - there's nothing to build a second version from. If they're genuinely different commits, check that mix.exs releases[:${RELEASE_NAME}][:steps] includes :tar, and look above for a warning that a version: could not be patched: a version read from the environment or from a file is the same for both refs unless build-command sets it, with RELUP_GUARD_VERSION_SUFFIX for instance."
   exit 1
 fi
 

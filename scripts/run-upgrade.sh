@@ -66,18 +66,70 @@ for vm_args_file in "releases/${OLD_VERSION}/vm.args" "releases/${OLD_VERSION}/r
   fi
 done
 
+# stop is an rpc, so it only works on a node that answers. One that is still
+# booting when this script gives up, or that hangs, would be left running on
+# the runner, so what stop could not reach is ended by its node name, which
+# is unique to this run and is on the command line of its processes.
 cleanup() {
   ./bin/"${RELEASE_NAME}" stop >/dev/null 2>&1 || true
+  pkill -f "relup_guard_old_${UNIQUE_SUFFIX}" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
+
+# GNU timeout is not part of macOS, and gtimeout only exists there once
+# coreutils is installed. Perl is on every macOS and Linux runner, so it is
+# the last resort: it runs the command as a child, and on the alarm kills it
+# and exits 124, the code GNU timeout uses, so the caller checks one value.
+run_with_timeout() {
+  local seconds="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$seconds" "$@"
+  elif command -v gtimeout >/dev/null 2>&1; then
+    gtimeout "$seconds" "$@"
+  else
+    # shellcheck disable=SC2016
+    perl -e '
+      my $seconds = shift;
+      my $pid = fork();
+      if ($pid == 0) { exec @ARGV or exit 127 }
+      $SIG{ALRM} = sub { kill "TERM", $pid; waitpid($pid, 0); exit 124 };
+      alarm $seconds;
+      waitpid($pid, 0);
+      exit($? >> 8);
+    ' "$seconds" "$@"
+  fi
+}
+
+# What the node wrote while it booted, for a release that did not come up.
+# A daemon has no terminal: run_erl keeps its output in tmp/log.
+print_boot_log() {
+  local log found=false
+  for log in tmp/log/erlang.log.*; do
+    [ -f "$log" ] || continue
+    found=true
+    echo "----- ${log} (last 100 lines) -----"
+    tail -n 100 "$log"
+  done
+  if [ "$found" != true ]; then
+    echo "The node wrote no boot log under tmp/log."
+  fi
+}
 
 echo "Booting old release (${OLD_VERSION}) as a daemon..."
 ./bin/"${RELEASE_NAME}" daemon
 
-echo "Waiting for ${RELEASE_NAME} to come up (timeout ${BOOT_TIMEOUT}s)..."
+# The node answers an rpc as soon as its distribution is up, which is before
+# its applications have started. An upgrade applied then runs in the middle
+# of the boot. init:get_status/0 is {started, started} only once the boot
+# script has run to its end, which is every application of the release
+# started, so that is what is waited for, not just a node that answers.
+echo "Waiting for ${RELEASE_NAME} to finish booting (timeout ${BOOT_TIMEOUT}s)..."
 booted=false
-for ((i = 1; i <= BOOT_TIMEOUT; i++)); do
-  if ./bin/"${RELEASE_NAME}" pid >/dev/null 2>&1; then
+boot_deadline=$((SECONDS + BOOT_TIMEOUT))
+while [ "$SECONDS" -lt "$boot_deadline" ]; do
+  boot_status=$(./bin/"${RELEASE_NAME}" rpc 'IO.puts(inspect(:init.get_status()))' 2>/dev/null || true)
+  if [ "$boot_status" = "{:started, :started}" ]; then
     booted=true
     break
   fi
@@ -85,10 +137,11 @@ for ((i = 1; i <= BOOT_TIMEOUT; i++)); do
 done
 
 if [ "$booted" != true ]; then
-  echo "::error title=Release did not boot::${RELEASE_NAME} did not boot within ${BOOT_TIMEOUT}s."
+  print_boot_log
+  echo "::error title=Release did not boot::${RELEASE_NAME} did not finish booting within ${BOOT_TIMEOUT}s. The boot log of the node is printed above. A common cause is an environment variable or a service, a database for instance, that the release needs when it starts and that this job does not provide."
   exit 1
 fi
-echo "Node is up."
+echo "Node is up and every application of the release has started."
 
 # The whole point of a hot upgrade is that the running OS process never
 # restarts - only its code does. Capturing the OS pid now and comparing it
@@ -245,7 +298,7 @@ echo "Synthesizing and applying the upgrade ${OLD_VERSION} -> ${NEW_VERSION} (ti
 # a Kubernetes readinessProbe or a blue/green health check is built to
 # catch fast rather than let run out the clock.
 set +e
-RPC_OUTPUT=$(timeout "${UPGRADE_TIMEOUT}" ./bin/"${RELEASE_NAME}" rpc "$RPC_EXPR" 2>&1)
+RPC_OUTPUT=$(run_with_timeout "${UPGRADE_TIMEOUT}" ./bin/"${RELEASE_NAME}" rpc "$RPC_EXPR" 2>&1)
 RPC_EXIT=$?
 set -e
 echo "$RPC_OUTPUT"
