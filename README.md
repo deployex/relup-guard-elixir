@@ -39,6 +39,7 @@ Your project needs the following already in place; `relup-guard-elixir` does not
 - The calling workflow must check out the repository with `fetch-depth: 0`, so both `old-ref` and `new-ref` are reachable as git history.
 - The calling workflow must set up the Erlang/Elixir toolchain itself (e.g. with `erlef/setup-beam`), matching whatever `.tool-versions` or version pins your project uses.
 - A Linux or macOS runner (e.g. `ubuntu-24.04`).
+  On macOS nothing has to be installed: where neither `timeout` nor `gtimeout` exists, the upgrade timeout is enforced with Perl.
   Mix releases only support daemon/pid/rpc boot-script commands on Unix; Windows releases use a separate, admin-only service mode with none of them, so `relup-guard-elixir` fails fast with an explanation rather than running on `windows-*`.
 
 `relup-guard-elixir` checks out `old-ref` and then `new-ref` in place, in the job's own working directory, so it leaves the checkout on `new-ref` when it finishes.
@@ -100,11 +101,11 @@ A few things this doesn't cover:
 - If `runtime.exs` checks out a real dependency, such as a database, that dependency has to actually be reachable in the job (e.g. a `services:` container), the same as it would for any other test job.
 - `relup-guard-elixir` sets `RELEASE_COOKIE`, `RELEASE_NODE`, and `RELEASE_DISTRIBUTION` itself, to boot the old release under a node name and cookie unique to that run - not just on a single runner, but across two concurrent jobs sharing the same self-hosted runner, where a fixed node name would otherwise let one job's RPCs land on the other job's node. If your own `runtime.exs` reads any of those three specifically, treat them as reserved - whatever you set will be overridden.
 - It also appends `-kernel inet_dist_use_interface {127,0,0,1}` to the extracted release's `vm.args`/`remote.vm.args`, restricting its Erlang distribution listener to loopback. This matters most on a self-hosted runner reachable on a wider network: without it, Erlang distribution binds to every interface by default regardless of the node name's own hostname, leaving a short-lived window where the test node is reachable network-wide, guarded only by a cookie that (unlike a real production one) is just a timestamp and pid.
-- If the upgrade itself raises - inside `unpack_release`/`make_relup`/`install_release`, or inside anything an `apply` instruction invokes as part of applying it, such as a newly-started child's `start_link` - `relup-guard-elixir` prints the raw Erlang/Elixir crash term to the job log so the actual cause is visible, and that term can contain whatever value was in scope at the point of the crash. That's a problem if the value is a secret your own code fetched at runtime (e.g. from a secrets manager, via a config provider pattern) rather than one that came in through this step's own `env:`. GitHub automatically masks values it already knows are secrets - the ones passed through its own `secrets:` context - but it has no way to know about a value your application fetched on its own, so that one can't be auto-masked by default. If that's a real risk for your release, mask it yourself in the calling workflow: GitHub's `::add-mask::` command (`echo "::add-mask::$THE_VALUE"`) matches by value wherever it later appears in the log, including from inside a nested crash dump this step prints. This specifically does not apply to the old release simply failing to boot in the first place - that path only ever reports a generic timeout, with no crash detail to leak.
+- If the upgrade itself raises - inside `unpack_release`/`make_relup`/`install_release`, or inside anything an `apply` instruction invokes as part of applying it, such as a newly-started child's `start_link` - `relup-guard-elixir` prints the raw Erlang/Elixir crash term to the job log so the actual cause is visible, and that term can contain whatever value was in scope at the point of the crash. That's a problem if the value is a secret your own code fetched at runtime (e.g. from a secrets manager, via a config provider pattern) rather than one that came in through this step's own `env:`. GitHub automatically masks values it already knows are secrets - the ones passed through its own `secrets:` context - but it has no way to know about a value your application fetched on its own, so that one can't be auto-masked by default. If that's a real risk for your release, mask it yourself in the calling workflow: GitHub's `::add-mask::` command (`echo "::add-mask::$THE_VALUE"`) matches by value wherever it later appears in the log, including from inside a nested crash dump this step prints. The same holds for the old release failing to boot: `relup-guard-elixir` prints the last lines of the node's own boot log, which has whatever the application logged or crashed on.
 
 ### Booting a release that needs a database
 
-If the release starts an `Ecto.Repo` (or anything else that connects out on boot), the old release simply won't come up without that dependency reachable, and `relup-guard-elixir` will time out with a generic "did not boot" error rather than the real cause.
+If the release starts an `Ecto.Repo` (or anything else that connects out on boot), the old release simply won't come up without that dependency reachable, and `relup-guard-elixir` fails with "did not boot" and the boot log of the node, which has the real cause.
 This is the same problem as running `mix test` in CI, and it has the same fix: add the dependency as a `services:` container on the job, and point the release at it with `env:`.
 
 ```yaml
@@ -143,6 +144,23 @@ jobs:
 If the schema needs to exist before the release will boot (rather than being created by the release itself on startup), run migrations against that database as a step before `relup-guard-elixir`, the same way you would before a normal integration test job.
 `relup-guard-elixir` has no opinion on this either way - it boots whatever `bin/<name> daemon` boots, exactly as a real deploy would.
 
+### A version that `mix.exs` does not hold as a literal
+
+`relup-guard-elixir` gives each ref a version of its own by patching the `version:` of every `mix.exs` (see step 2 of [How it works](#how-it-works)).
+It can patch a string literal, a module attribute set to one, and a `def version, do: "..."` helper.
+A version read when `mix.exs` is compiled, from the environment or from a file, is left as it is with a `::warning::`, and both refs then build the same version.
+
+For that case the suffix is exported to `build-command` as `RELUP_GUARD_VERSION_SUFFIX`, the first 12 characters of the commit of the ref being built:
+
+```yaml
+- uses: deployex/relup-guard-elixir@v1
+  with:
+    old-ref: ${{ github.event.pull_request.base.sha }}
+    release-name: my_app
+    # mix.exs has: version: System.get_env("MY_APP_VERSION", "0.1.0")
+    build-command: mix deps.get && MY_APP_VERSION="0.1.0+${RELUP_GUARD_VERSION_SUFFIX}" mix release
+```
+
 ### Inputs
 
 | Input | Required | Default | Description |
@@ -153,7 +171,7 @@ If the schema needs to exist before the release will boot (rather than being cre
 | `mix-env` | no | `prod` | `MIX_ENV` used to build both releases. |
 | `working-directory` | no | `.` | Directory containing the `mix.exs` that defines the release, relative to the repository root. Use this when the release isn't built from the repository root (e.g. one app of an umbrella). |
 | `build-command` | no | `mix deps.get && mix release` | Command run to produce the release tarball, once per ref, in `working-directory`. |
-| `boot-timeout-seconds` | no | `30` | How long to wait for the old release to boot before failing. Must be a non-negative integer - anything else fails fast with a clear error instead of being silently misread. |
+| `boot-timeout-seconds` | no | `30` | How long to wait for the old release to boot, which is every application of the release started, before failing. Must be a non-negative integer - anything else fails fast with a clear error instead of being silently misread. |
 | `upgrade-timeout-seconds` | no | `60` | How long to wait for the unpack/make_relup/install/make_permanent sequence to finish before treating it as hung and failing fast, rather than relying on the calling job's own timeout. Must be a non-negative integer - anything else fails fast with a clear error instead of being silently misread. |
 | `fail-on-relup-warnings` | no | `false` | Treat `systools:make_relup/4` warnings, and relup-guard-elixir's own "module loaded but possibly never started" check, as failures instead of only annotating them with `::warning::`. |
 
@@ -175,7 +193,9 @@ If the schema needs to exist before the release will boot (rather than being cre
    Mix appup tooling (Jellyfish included) finds the "previous version" to diff against by looking inside the same `_build/<env>/rel/<name>/releases/` tree a prior build already populated, not from git history directly - so the two builds have to be sequential in place, the same way `git checkout <old> && mix release && git checkout <new> && mix release` would work by hand.
 4. **Fail fast if the versions are still identical.**
    The one case step 2's suffix can't paper over: old-ref and new-ref resolving to the exact same commit, which gets the exact same suffix too, and genuinely has no second version to relup against.
-5. **Boot the old release as a daemon**, using an isolated node name and cookie so it cannot collide with anything else running on the runner, and `-kernel inet_dist_use_interface {127,0,0,1}` so its Erlang distribution port is actually restricted to loopback rather than the all-interfaces default Erlang distribution uses regardless of what hostname the node name itself says.
+5. **Boot the old release as a daemon, and wait until it has finished booting**, using an isolated node name and cookie so it cannot collide with anything else running on the runner, and `-kernel inet_dist_use_interface {127,0,0,1}` so its Erlang distribution port is actually restricted to loopback rather than the all-interfaces default Erlang distribution uses regardless of what hostname the node name itself says.
+   A node answers an rpc before its applications have started, so "booted" is `init:get_status/0` returning `{started, started}`: the boot script ran to its end. An upgrade is never applied to a release that is still starting.
+   When it does not get there within `boot-timeout-seconds`, the last lines of the node's boot log are printed with the error.
 6. **Unpack the new release into it** via `release_handler:unpack_release/1`, which places the new `.rel` and `lib/<app>-<new-version>/ebin` alongside the old ones on the already-running node.
    If the tarball is missing the flat `.rel` file described under Prerequisites, this fails with a specific explanation naming that exact missing path, rather than the raw `{:error, {:enoent, Path}}` tuple `unpack_release/1` itself returns.
 7. **Synthesize the relup** via `systools:make_relup/4`, now that both versions' `.rel` files and the new version's `.appup` files coexist on that node - this is the step most naive "does it build" checks skip entirely.

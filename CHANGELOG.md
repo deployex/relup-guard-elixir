@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- The upgrade is no longer applied to a release that is still booting. The old release counted as booted as soon as its node answered an rpc, which is before its applications have started. It now waits for `init:get_status/0` to return `{started, started}`, within the same `boot-timeout-seconds`.
+- A release that does not boot now fails with the last lines of the node's boot log, not only with a timeout.
+- `upgrade-timeout-seconds` works on a macOS runner, which has no `timeout` command: `gtimeout` is used where it exists, and Perl otherwise.
+- A node that was still booting when the action gave up is no longer left running on the runner.
+
+### Added
+
+- `RELUP_GUARD_VERSION_SUFFIX` is exported to `build-command`, for a project whose version is read from the environment or from a file when `mix.exs` is compiled, which the version patch cannot change. The error for two refs that build the same version now points at it.
+
 ## 1.1.1
 
 ### Changed
