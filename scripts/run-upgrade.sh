@@ -9,6 +9,17 @@ NEW_VERSION="$5"
 BOOT_TIMEOUT="${6:-30}"
 UPGRADE_TIMEOUT="${7:-60}"
 FAIL_ON_WARNINGS="${8:-false}"
+FRESH_BOOT_CHECK="${9:-warn}"
+
+SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+case "$FRESH_BOOT_CHECK" in
+  warn | fail | off) ;;
+  *)
+    echo "::error title=Invalid fresh-boot-check::'${FRESH_BOOT_CHECK}' is not one of warn, fail, off."
+    exit 1
+    ;;
+esac
 
 # Validated up front rather than left to whatever happens to consume them
 # later. A non-numeric boot-timeout-seconds (e.g. a typo) hits bash
@@ -40,8 +51,11 @@ tar -xzf "$OLD_TARBALL" -C "$EXTRACT_DIR"
 # where a fixed "relup_guard_old@127.0.0.1" would collide with a second
 # job's node of the same name under the same epmd.
 UNIQUE_SUFFIX="$(date +%s)_$$"
+OLD_NODE="relup_guard_old_${UNIQUE_SUFFIX}@127.0.0.1"
+FRESH_NODE="relup_guard_new_${UNIQUE_SUFFIX}@127.0.0.1"
+FRESH_DIR=""
 export RELEASE_COOKIE="relup-guard-${UNIQUE_SUFFIX}"
-export RELEASE_NODE="relup_guard_old_${UNIQUE_SUFFIX}@127.0.0.1"
+export RELEASE_NODE="$OLD_NODE"
 export RELEASE_DISTRIBUTION="name"
 
 cd "$EXTRACT_DIR" || exit 1
@@ -60,19 +74,28 @@ cd "$EXTRACT_DIR" || exit 1
 # consumer's own vm.args/remote.vm.args survives; both files exist by
 # default even when empty of active directives. remote.vm.args covers the
 # ephemeral client node the "rpc" subcommand spins up for each call below.
-for vm_args_file in "releases/${OLD_VERSION}/vm.args" "releases/${OLD_VERSION}/remote.vm.args"; do
-  if [ -f "$vm_args_file" ]; then
-    echo '-kernel inet_dist_use_interface {127,0,0,1}' >> "$vm_args_file"
-  fi
-done
+restrict_distribution_to_loopback() {
+  local version="$1" vm_args_file
+  for vm_args_file in "releases/${version}/vm.args" "releases/${version}/remote.vm.args"; do
+    if [ -f "$vm_args_file" ]; then
+      echo '-kernel inet_dist_use_interface {127,0,0,1}' >> "$vm_args_file"
+    fi
+  done
+}
+
+restrict_distribution_to_loopback "$OLD_VERSION"
 
 # stop is an rpc, so it only works on a node that answers. One that is still
 # booting when this script gives up, or that hangs, would be left running on
 # the runner, so what stop could not reach is ended by its node name, which
 # is unique to this run and is on the command line of its processes.
 cleanup() {
-  ./bin/"${RELEASE_NAME}" stop >/dev/null 2>&1 || true
+  (cd "$EXTRACT_DIR" && RELEASE_NODE="$OLD_NODE" ./bin/"${RELEASE_NAME}" stop) >/dev/null 2>&1 || true
+  if [ -n "$FRESH_DIR" ]; then
+    (cd "$FRESH_DIR" && RELEASE_NODE="$FRESH_NODE" ./bin/"${RELEASE_NAME}" stop) >/dev/null 2>&1 || true
+  fi
   pkill -f "relup_guard_old_${UNIQUE_SUFFIX}" >/dev/null 2>&1 || true
+  pkill -f "relup_guard_new_${UNIQUE_SUFFIX}" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -124,17 +147,23 @@ echo "Booting old release (${OLD_VERSION}) as a daemon..."
 # of the boot. init:get_status/0 is {started, started} only once the boot
 # script has run to its end, which is every application of the release
 # started, so that is what is waited for, not just a node that answers.
+wait_for_boot() {
+  local boot_status boot_deadline=$((SECONDS + BOOT_TIMEOUT))
+  while [ "$SECONDS" -lt "$boot_deadline" ]; do
+    boot_status=$(./bin/"${RELEASE_NAME}" rpc 'IO.puts(inspect(:init.get_status()))' 2>/dev/null || true)
+    if [ "$boot_status" = "{:started, :started}" ]; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
 echo "Waiting for ${RELEASE_NAME} to finish booting (timeout ${BOOT_TIMEOUT}s)..."
 booted=false
-boot_deadline=$((SECONDS + BOOT_TIMEOUT))
-while [ "$SECONDS" -lt "$boot_deadline" ]; do
-  boot_status=$(./bin/"${RELEASE_NAME}" rpc 'IO.puts(inspect(:init.get_status()))' 2>/dev/null || true)
-  if [ "$boot_status" = "{:started, :started}" ]; then
-    booted=true
-    break
-  fi
-  sleep 1
-done
+if wait_for_boot; then
+  booted=true
+fi
 
 if [ "$booted" != true ]; then
   print_boot_log
@@ -339,6 +368,119 @@ if [ -z "$NEW_OS_PID" ] || [ "$NEW_OS_PID" != "$OLD_OS_PID" ]; then
 fi
 echo "OS pid unchanged (${OLD_OS_PID}): confirmed this was a hot code swap, not a restart."
 
+# The upgrade went through, and that says nothing about what it left out. A
+# hot upgrade loads code. It does not start a child added to a supervisor,
+# attach a handler that the new version attaches when it boots, or rebuild a
+# cache the previous version filled. None of that fails, logs, or shows in a
+# health check. What does show it is a node that booted the new release from
+# scratch: whatever that node has and this one lacks, the upgrade did not do.
+BOOT_DIFFERENCES=0
+FRESH_BOOT_PROBLEM=""
+
+# Prints the snapshot of the node whose release is the current directory, one
+# sorted line per thing, or fails when the node did not answer in full.
+take_snapshot() {
+  local output
+  output=$(run_with_timeout 60 ./bin/"${RELEASE_NAME}" rpc "$(cat "${SCRIPTS_DIR}/snapshot.exs")" 2>&1) || return 1
+  grep -q "^RELUP_GUARD_SNAPSHOT_DONE" <<< "$output" || return 1
+  echo "$output" | sed -n 's/^RELUP_GUARD_SNAPSHOT: //p' | LC_ALL=C sort -u
+}
+
+if [ "$FRESH_BOOT_CHECK" != "off" ]; then
+  SNAPSHOT_DIR=$(mktemp -d "${RUNNER_TEMP:-/tmp}/relup-guard-snapshot.XXXXXX")
+
+  if ! take_snapshot > "${SNAPSHOT_DIR}/upgraded"; then
+    FRESH_BOOT_PROBLEM="the upgraded node did not answer the snapshot"
+  fi
+
+  # Two nodes of the same release cannot run at once, the second would find
+  # the port of its endpoint taken, so the upgraded node is stopped first.
+  ./bin/"${RELEASE_NAME}" stop >/dev/null 2>&1 || true
+  stop_deadline=$((SECONDS + 30))
+  while pgrep -f "relup_guard_old_${UNIQUE_SUFFIX}" >/dev/null 2>&1 && [ "$SECONDS" -lt "$stop_deadline" ]; do
+    sleep 1
+  done
+
+  if [ -z "$FRESH_BOOT_PROBLEM" ]; then
+    FRESH_DIR=$(mktemp -d "${RUNNER_TEMP:-/tmp}/relup-guard-new.XXXXXX")
+    tar -xzf "$NEW_TARBALL" -C "$FRESH_DIR"
+    cd "$FRESH_DIR" || exit 1
+    export RELEASE_NODE="$FRESH_NODE"
+    restrict_distribution_to_loopback "$NEW_VERSION"
+
+    echo "Booting the new release (${NEW_VERSION}) from scratch, to compare it with the upgraded node..."
+    ./bin/"${RELEASE_NAME}" daemon
+
+    if ! wait_for_boot; then
+      print_boot_log
+      FRESH_BOOT_PROBLEM="the new release did not finish booting from scratch within ${BOOT_TIMEOUT}s, its boot log is printed above"
+    elif ! take_snapshot > "${SNAPSHOT_DIR}/fresh"; then
+      FRESH_BOOT_PROBLEM="the freshly booted node did not answer the snapshot"
+    fi
+
+    ./bin/"${RELEASE_NAME}" stop >/dev/null 2>&1 || true
+  fi
+
+  if [ -n "$FRESH_BOOT_PROBLEM" ]; then
+    if [ "$FRESH_BOOT_CHECK" = "fail" ]; then
+      echo "::error title=Could not compare with a fresh boot (fresh-boot-check is fail)::The upgrade to ${NEW_VERSION} succeeded, but ${FRESH_BOOT_PROBLEM}."
+      exit 1
+    fi
+    echo "::warning title=Could not compare with a fresh boot::The upgrade to ${NEW_VERSION} succeeded, but ${FRESH_BOOT_PROBLEM}."
+  else
+    # What only the fresh boot has is what the upgrade did not create, for
+    # every kind. What only the upgraded node has is reported for the kinds
+    # that are fixed once a node has booted. A table, a registered process
+    # or a term can also appear later, on first use, and the upgraded node
+    # has simply run for longer.
+    ONLY_FRESH=$(LC_ALL=C comm -23 "${SNAPSHOT_DIR}/fresh" "${SNAPSHOT_DIR}/upgraded")
+    ONLY_UPGRADED=$(LC_ALL=C comm -13 "${SNAPSHOT_DIR}/fresh" "${SNAPSHOT_DIR}/upgraded" |
+      grep -E "^(application|supervised|telemetry handler|logger handler|logger filter)$(printf '\t')" || true)
+
+    count_lines() { if [ -n "$1" ]; then echo "$1" | wc -l | tr -d ' '; else echo 0; fi; }
+
+    # A process that is not running comes first, a table or a term last.
+    by_importance() {
+      awk -F '\t' '{
+        rank = 9
+        if ($1 == "supervised") rank = 1
+        else if ($1 == "application") rank = 2
+        else if ($1 == "registered process") rank = 3
+        else if ($1 == "telemetry handler") rank = 4
+        else if ($1 == "logger handler" || $1 == "logger filter") rank = 5
+        else if ($1 == "persistent_term") rank = 6
+        print rank "\t" $0
+      }' | LC_ALL=C sort -s -n -k1,1 | cut -f2-
+    }
+
+    if [ -n "$ONLY_FRESH" ]; then ONLY_FRESH=$(echo "$ONLY_FRESH" | by_importance); fi
+    if [ -n "$ONLY_UPGRADED" ]; then ONLY_UPGRADED=$(echo "$ONLY_UPGRADED" | by_importance); fi
+    BOOT_DIFFERENCES=$(($(count_lines "$ONLY_FRESH") + $(count_lines "$ONLY_UPGRADED")))
+
+    if [ "$BOOT_DIFFERENCES" -eq 0 ]; then
+      echo "The upgraded node matches a fresh boot of ${NEW_VERSION}: same applications, supervised processes, handlers, tables and cached terms."
+    else
+      echo "The upgraded node differs from a fresh boot of ${NEW_VERSION} in ${BOOT_DIFFERENCES} place(s):"
+      if [ -n "$ONLY_FRESH" ]; then
+        echo "  Only after a fresh boot, so the upgrade did not create it:"
+        echo "$ONLY_FRESH" | sed "s/$(printf '\t')/: /; s/^/    /"
+      fi
+      if [ -n "$ONLY_UPGRADED" ]; then
+        echo "  Only after the upgrade, so the upgrade left it behind:"
+        echo "$ONLY_UPGRADED" | sed "s/$(printf '\t')/: /; s/^/    /"
+      fi
+
+      FIRST=$(printf '%s\n%s\n' "$ONLY_FRESH" "$ONLY_UPGRADED" | grep -v '^$' | head -n 3 | sed "s/$(printf '\t')/: /" | paste -sd ';' - | sed 's/;/; /g')
+      MESSAGE="After the upgrade to ${NEW_VERSION} the node differs from one that booted that release from scratch in ${BOOT_DIFFERENCES} place(s), the full list is in the step log. First: ${FIRST}. A hot upgrade loads code, it does not start a child added to a supervisor, attach a handler the new version attaches at boot, or rebuild a cache the previous version filled. Each of these needs an instruction in the appup, a code_change/3, or a full deployment of this release."
+      if [ "$FRESH_BOOT_CHECK" = "fail" ]; then
+        echo "::error title=The upgraded node differs from a fresh boot (fresh-boot-check is fail)::${MESSAGE}"
+        exit 1
+      fi
+      echo "::warning title=The upgraded node differs from a fresh boot::${MESSAGE}"
+    fi
+  fi
+fi
+
 # Only reachable with fail-on-relup-warnings left false (true exits above
 # instead), so a warning here means the job's own overall status will
 # read "success" - which, without this, would look identical in the job
@@ -346,11 +488,12 @@ echo "OS pid unchanged (${OLD_OS_PID}): confirmed this was a hot code swap, not 
 # summary is being visible at a glance without opening step logs; a
 # warning that only shows up by opening them anyway defeats that.
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
-  if [ -n "$RELUP_WARNINGS" ] || [ -n "$UNSTARTED_MODULES" ]; then
+  if [ -n "$RELUP_WARNINGS" ] || [ -n "$UNSTARTED_MODULES" ] || [ "$BOOT_DIFFERENCES" -gt 0 ] || [ -n "$FRESH_BOOT_PROBLEM" ]; then
     echo "had-warnings=true" >> "$GITHUB_OUTPUT"
   else
     echo "had-warnings=false" >> "$GITHUB_OUTPUT"
   fi
+  echo "boot-differences=${BOOT_DIFFERENCES}" >> "$GITHUB_OUTPUT"
 fi
 
 echo "Hot upgrade to ${NEW_VERSION} succeeded."

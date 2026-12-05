@@ -222,6 +222,76 @@ jobs:
           echo "::error::Expected had-warnings=true for this run (old-ref/new-ref deliberately differ only by an unstarted supervised child), but got '${{ steps.relup-guard-elixir.outputs.had-warnings }}' instead."
           exit 1
 
+      # Worker2 is a child the upgrade never starts, so a fresh boot of the
+      # new release has two things the upgraded node lacks: the child in
+      # the supervision tree, and the name it registers.
+      - name: Assert the comparison with a fresh boot found Worker2
+        if: steps.relup-guard-elixir.outputs.boot-differences != '2'
+        run: |
+          echo "::error::Expected boot-differences=2 (Worker2 as a supervised child and as a registered process), but got '${{ steps.relup-guard-elixir.outputs.boot-differences }}' instead."
+          exit 1
+
+  # The same pair with fresh-boot-check: fail must fail on those
+  # differences, and with off must not look for them at all.
+  self-test-fresh-boot-differences-fail-when-strict:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "29"
+          elixir-version: "1.20.5"
+
+      - name: relup-guard-elixir (expected to fail - fresh-boot-check is fail)
+        id: relup-guard-elixir
+        continue-on-error: true
+        uses: ./
+        with:
+          old-ref: c8b52d45241eb66d680a41c999e591e275fb0068
+          new-ref: ${{ github.sha }}
+          release-name: relup_demo
+          working-directory: fixtures/demo_app
+          fresh-boot-check: "fail"
+
+      - name: Assert it actually failed
+        if: steps.relup-guard-elixir.outcome != 'failure'
+        run: |
+          echo "::error::relup-guard-elixir was expected to fail (fresh-boot-check: fail turns the Worker2 difference into a failure), but its outcome was '${{ steps.relup-guard-elixir.outcome }}' instead."
+          exit 1
+
+  self-test-fresh-boot-check-off:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "29"
+          elixir-version: "1.20.5"
+
+      - name: relup-guard-elixir
+        id: relup-guard-elixir
+        uses: ./
+        with:
+          old-ref: c8b52d45241eb66d680a41c999e591e275fb0068
+          new-ref: ${{ github.sha }}
+          release-name: relup_demo
+          working-directory: fixtures/demo_app
+          fresh-boot-check: "off"
+
+      - name: Assert no comparison ran
+        if: steps.relup-guard-elixir.outputs.boot-differences != '0'
+        run: |
+          echo "::error::Expected boot-differences=0 with fresh-boot-check: off, but got '${{ steps.relup-guard-elixir.outputs.boot-differences }}' instead."
+          exit 1
+
   self-test-unstarted-module-fails-when-strict:
     runs-on: ubuntu-24.04
     timeout-minutes: 15

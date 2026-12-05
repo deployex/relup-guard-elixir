@@ -69,6 +69,18 @@ inputs:
       succeeding either way.
     required: false
     default: "false"
+  fresh-boot-check:
+    description: >
+      After the upgrade, boot the new release from scratch and compare the
+      two nodes: started applications, supervised processes, telemetry and
+      logger handlers, named ETS tables, registered processes and
+      persistent_term entries. What the fresh boot has and the upgraded
+      node lacks is what the upgrade did not do, a child added to a
+      supervisor that was never started for instance. "warn" annotates the
+      differences, "fail" makes them a failure, "off" skips the comparison
+      and the second boot it needs.
+    required: false
+    default: "warn"
 
 outputs:
   old-version:
@@ -85,6 +97,12 @@ outputs:
       $GITHUB_STEP_SUMMARY, which is scoped to the step that wrote it and
       can't be read back by a later, separate step.
     value: ${{ steps.run-upgrade.outputs.had-warnings }}
+  boot-differences:
+    description: >
+      How many differences were found between the upgraded node and a
+      fresh boot of the new release. "0" when they match, when
+      fresh-boot-check is "off", or when the comparison could not run.
+    value: ${{ steps.run-upgrade.outputs.boot-differences }}
 
 runs:
   using: "composite"
@@ -185,7 +203,8 @@ runs:
         BOOT_TIMEOUT_SECONDS: ${{ inputs.boot-timeout-seconds }}
         UPGRADE_TIMEOUT_SECONDS: ${{ inputs.upgrade-timeout-seconds }}
         FAIL_ON_WARNINGS: ${{ inputs.fail-on-relup-warnings }}
-      run: '"${{ github.action_path }}/scripts/run-upgrade.sh" "$RELEASE_NAME" "$OLD_TARBALL" "$NEW_TARBALL" "$OLD_VERSION" "$NEW_VERSION" "$BOOT_TIMEOUT_SECONDS" "$UPGRADE_TIMEOUT_SECONDS" "$FAIL_ON_WARNINGS"'
+        FRESH_BOOT_CHECK: ${{ inputs.fresh-boot-check }}
+      run: '"${{ github.action_path }}/scripts/run-upgrade.sh" "$RELEASE_NAME" "$OLD_TARBALL" "$NEW_TARBALL" "$OLD_VERSION" "$NEW_VERSION" "$BOOT_TIMEOUT_SECONDS" "$UPGRADE_TIMEOUT_SECONDS" "$FAIL_ON_WARNINGS" "$FRESH_BOOT_CHECK"'
 
     # Writes a human-readable result to the job's own Summary tab, the same
     # convention actions/cache and many other popular actions follow via
