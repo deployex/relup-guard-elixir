@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.3.0
+
+### Added
+
+- After the upgrade, the new release is booted from scratch and compared with the upgraded node: started applications, supervised processes, telemetry and logger handlers, named ETS tables, registered processes and `persistent_term` entries. What the fresh boot has and the upgraded node lacks is what the upgrade did not do, such as starting a child added to a supervisor or rebuilding a cache. The new `fresh-boot-check` input is `warn` by default, and takes `fail` and `off`. The new `boot-differences` output holds the count, and `had-warnings` is `"true"` when there are any.
+
 ## 1.2.0
 
 ### Fixed

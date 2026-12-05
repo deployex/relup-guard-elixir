@@ -174,6 +174,7 @@ For that case the suffix is exported to `build-command` as `RELUP_GUARD_VERSION_
 | `boot-timeout-seconds` | no | `30` | How long to wait for the old release to boot, which is every application of the release started, before failing. Must be a non-negative integer - anything else fails fast with a clear error instead of being silently misread. |
 | `upgrade-timeout-seconds` | no | `60` | How long to wait for the unpack/make_relup/install/make_permanent sequence to finish before treating it as hung and failing fast, rather than relying on the calling job's own timeout. Must be a non-negative integer - anything else fails fast with a clear error instead of being silently misread. |
 | `fail-on-relup-warnings` | no | `false` | Treat `systools:make_relup/4` warnings, and relup-guard-elixir's own "module loaded but possibly never started" check, as failures instead of only annotating them with `::warning::`. |
+| `fresh-boot-check` | no | `warn` | After the upgrade, boot the new release from scratch and compare the two nodes. `warn` annotates what differs, `fail` makes it a failure, `off` skips the comparison and the second boot it needs. See step 11 below. |
 
 ### Outputs
 
@@ -181,7 +182,8 @@ For that case the suffix is exported to `build-command` as `RELUP_GUARD_VERSION_
 |---|---|
 | `old-version` | The version string built from `old-ref`. |
 | `new-version` | The version string built from `new-ref`. |
-| `had-warnings` | `"true"` if the upgrade succeeded but raised a relup warning (see step 6 below), `"false"` otherwise. |
+| `had-warnings` | `"true"` if the upgrade succeeded but raised a relup warning (see step 7 below) or differs from a fresh boot (see step 11), `"false"` otherwise. |
+| `boot-differences` | How many differences were found between the upgraded node and a fresh boot of the new release. `"0"` when they match, when `fresh-boot-check` is `off`, or when the comparison could not run. |
 
 ## How it works
 
@@ -209,8 +211,15 @@ For that case the suffix is exported to `build-command` as `RELUP_GUARD_VERSION_
 9. **Confirm the new version is actually the one left running**, via `release_handler:which_releases/0`, rather than trusting that the install calls alone imply success.
 10. **Confirm the OS process never restarted**, by comparing the node's OS pid before and after.
     The entire point of a hot upgrade is that the running process survives it; `which_releases/0` alone can't tell a genuine in-place code swap from a disguised full restart (a stray `restart_new_emulator` instruction, or an init system quietly restarting a crashed node) that happens to land on the right version anyway.
-11. **Stop the node** and report pass/fail.
-12. **Write old-version, new-version, and the result to the job's Summary tab**, via `$GITHUB_STEP_SUMMARY` - the same convention `actions/cache` and other popular actions use so the outcome is visible at a glance without opening step logs, even when an earlier step failed first. `$GITHUB_STEP_SUMMARY` is scoped to the step that writes it, though: a later step in the calling workflow can't read this content back through that same env var, even within the same job - use the `had-warnings` output instead for that.
+11. **Compare the upgraded node with a fresh boot of the new release**, unless `fresh-boot-check` is `off`.
+    An upgrade that installs says nothing about what it left out. A hot upgrade loads code: it does not start a child that the new version adds to a supervisor, attach a handler that the new version attaches when it boots, or rebuild a cache that the previous version filled. None of that fails, is logged, or shows in a health check.
+    A node that booted the new release from scratch does show it. The upgraded node is stopped, the new tarball is booted on its own, and the two are compared: started applications, supervised processes by their path in the tree, telemetry handlers, logger handlers and filters, named ETS tables, registered processes, and `persistent_term` entries with the keys of the maps they hold.
+    What only the fresh boot has is what the upgrade did not create. What only the upgraded node has is reported for applications, supervised processes and handlers, which are fixed once a node has booted, and not for tables, registered processes and terms, which can also appear on first use.
+    Anything named after a pid, a reference or a port is left out, as are children with no id of their own, those of a `DynamicSupervisor` for instance.
+    The differences are listed in the step log, processes first, and annotated with `::warning::`. Set `fresh-boot-check: fail` to make them a failure. A difference is not always a bug: a library that registers something per application version, a tracer for instance, shows one line for each dependency the release upgrades.
+    The new release has to boot with the same environment as the old one. When it does not, that is reported the same way, with its boot log.
+12. **Stop the node** and report pass/fail.
+13. **Write old-version, new-version, and the result to the job's Summary tab**, via `$GITHUB_STEP_SUMMARY` - the same convention `actions/cache` and other popular actions use so the outcome is visible at a glance without opening step logs, even when an earlier step failed first. `$GITHUB_STEP_SUMMARY` is scoped to the step that writes it, though: a later step in the calling workflow can't read this content back through that same env var, even within the same job - use the `had-warnings` output instead for that.
     A success with `fail-on-relup-warnings` left false but a warning raised anyway shows as its own distinct "⚠️ succeeded, with warnings" result, not an indistinguishable plain "✅" - otherwise the summary's whole point (visible at a glance) would fail silently for exactly the runs it matters most for.
 
 ## What this does not do (yet)
@@ -237,6 +246,7 @@ For that case the suffix is exported to `build-command` as `RELUP_GUARD_VERSION_
 
 - The main self-test job, and two more exercising `new-ref`'s documented default and a deterministic `boot-timeout-seconds: "0"` failure, build from a dedicated `fixtures/baseline` branch (an earlier state of `fixtures/demo_app`, without `Worker2`) against the current commit.
 - Two more jobs exercise the "unstarted module" check from that same pair, covering both directions of `fail-on-relup-warnings`: one confirms the default (`false`) still succeeds with just the `::warning::`, the other confirms `true` turns that same warning into a failure.
+- The same pair exercises the comparison with a fresh boot, since `Worker2` is a child the upgrade never starts: the default reports it in `boot-differences`, `fresh-boot-check: fail` fails on it, and `off` reports none.
 - A negative test confirms identical `old-ref`/`new-ref` fails outright (no second version to relup between), and another confirms an `old-ref` that doesn't resolve to any commit fails with a clear reason rather than a raw git error.
 - A final job exercises `upgrade-timeout-seconds` - the one failure mode no input value alone can force deterministically - using `RelupDemo.StuckWorker`, which casts itself into a `receive after :infinity` on boot and so can never acknowledge the suspend request a real upgrade sends it. That fixture lives on a dedicated `fixtures/stuck-worker` branch, not `main`: a hang landing on `main`, even transiently, risks hanging the whole self-test rather than just adding a warning the way `Worker2` does. `actions/checkout`'s own `fetch-depth: 0` fetches every branch and tag, not just the triggering ref's history, so this job can still resolve that branch's commits from a checkout of `main`.
 - `shellcheck` runs against every script on every push.
